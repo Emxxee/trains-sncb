@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Fond plein (l'écran d'accueil arrondit les coins) ; le dessin reste dans la zone sûre centrale. -->
+  <rect width="512" height="512" fill="#0a5aa8"/>
+  <path d="M205 330 L168 404 M307 330 L344 404" stroke="#ffffff" stroke-width="18" stroke-linecap="round" fill="none"/>
+  <rect x="171" y="118" width="170" height="210" rx="40" fill="#ffffff"/>
+  <rect x="195" y="146" width="122" height="76" rx="14" fill="#0a5aa8"/>
+  <circle cx="212" cy="280" r="14" fill="#0a5aa8"/>
+  <circle cx="300" cy="280" r="14" fill="#0a5aa8"/>
+  <!-- Point vert « en direct », détaché du train par un anneau de la couleur du fond. -->
+  <circle cx="338" cy="124" r="34" fill="#0a5aa8"/>
+  <circle cx="338" cy="124" r="24" fill="#33c27b"/>
+</svg>
