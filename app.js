@@ -3,8 +3,8 @@
  *
  * Les trains SNCB ne publient pas de position GPS. La carte trouve les trains en
  * circulation dans les tableaux des grandes gares (API iRail), lit l'horaire de
- * chacun avec ses retards, puis le place en ligne droite entre la gare qu'il vient
- * de quitter et la suivante, recalculé chaque seconde.
+ * chacun avec ses retards, puis le fait avancer sur les voies Infrabel entre la
+ * gare qu'il vient de quitter et la suivante, recalculé chaque seconde.
  */
 
 const API = "https://api.irail.be/v1";
@@ -89,6 +89,152 @@ L.geoJSON(window.VOIES, { interactive: false, style: { color: jeton("--voie"), w
 carte.createPane("trains").style.zIndex = 450;
 const rendu = L.canvas({ pane: "trains", tolerance: 6 });
 
+// --- Réseau ferré : les trains avancent sur les voies -----------------------
+// Les voies sont raccordées aux jonctions et aux gares par outils/reseau_voies.py.
+// Entre deux arrêts, le train suit le plus court chemin sur les rails, à vitesse constante.
+
+const RAYON_TERRE = 6371000;
+const RAD = Math.PI / 180;
+const CASE = 0.02; // côté des cases de la grille de recherche, en degrés
+
+function metres(lat1, lon1, lat2, lon2) {
+  const x = (lon2 - lon1) * RAD * Math.cos(((lat1 + lat2) / 2) * RAD);
+  return RAYON_TERRE * Math.hypot(x, (lat2 - lat1) * RAD);
+}
+
+const reseau = { lat: [], lon: [], voisins: [], grille: new Map() };
+{
+  const index = new Map(); // "lon,lat" → numéro du nœud
+  const noeud = ([lon, lat]) => {
+    const cle = `${lon},${lat}`;
+    let n = index.get(cle);
+    if (n === undefined) {
+      n = reseau.lat.length;
+      index.set(cle, n);
+      reseau.lat.push(lat);
+      reseau.lon.push(lon);
+      reseau.voisins.push([]);
+      const c = `${Math.floor(lon / CASE)},${Math.floor(lat / CASE)}`;
+      if (reseau.grille.has(c)) reseau.grille.get(c).push(n);
+      else reseau.grille.set(c, [n]);
+    }
+    return n;
+  };
+  for (const ligne of [...window.VOIES.coordinates, ...(window.RACCORDS ?? [])]) {
+    let a = noeud(ligne[0]);
+    for (const point of ligne.slice(1)) {
+      const b = noeud(point);
+      const d = metres(reseau.lat[a], reseau.lon[a], reseau.lat[b], reseau.lon[b]);
+      reseau.voisins[a].push(b, d);
+      reseau.voisins[b].push(a, d);
+      a = b;
+    }
+  }
+}
+
+// Pose une gare sur le point de voie le plus proche (à moins d'1 km) ; sinon, elle reste où elle est.
+function surLesVoies(lat, lon) {
+  let noeud = -1;
+  let plusProche = 1000;
+  const cx = Math.floor(lon / CASE);
+  const cy = Math.floor(lat / CASE);
+  for (let i = cx - 1; i <= cx + 1; i++) {
+    for (let j = cy - 1; j <= cy + 1; j++) {
+      for (const n of reseau.grille.get(`${i},${j}`) ?? []) {
+        const d = metres(lat, lon, reseau.lat[n], reseau.lon[n]);
+        if (d < plusProche) {
+          plusProche = d;
+          noeud = n;
+        }
+      }
+    }
+  }
+  return noeud < 0 ? { noeud, lat, lon } : { noeud, lat: reseau.lat[noeud], lon: reseau.lon[noeud] };
+}
+
+// File de priorité (tas binaire) pour le plus court chemin.
+function ajouter(tas, element) {
+  tas.push(element);
+  for (let i = tas.length - 1; i > 0;) {
+    const p = (i - 1) >> 1;
+    if (tas[p][0] <= tas[i][0]) break;
+    [tas[p], tas[i]] = [tas[i], tas[p]];
+    i = p;
+  }
+}
+
+function retirer(tas) {
+  const haut = tas[0];
+  const dernier = tas.pop();
+  if (tas.length) {
+    tas[0] = dernier;
+    for (let i = 0; ;) {
+      const g = 2 * i + 1;
+      let m = i;
+      if (g < tas.length && tas[g][0] < tas[m][0]) m = g;
+      if (g + 1 < tas.length && tas[g + 1][0] < tas[m][0]) m = g + 1;
+      if (m === i) break;
+      [tas[m], tas[i]] = [tas[i], tas[m]];
+      i = m;
+    }
+  }
+  return haut;
+}
+
+// Plus court chemin sur les rails (Dijkstra), abandonné au-delà de `limite` mètres.
+function cheminSurVoies(depart, arrivee, limite) {
+  const distance = new Map([[depart, 0]]);
+  const avant = new Map();
+  const tas = [[0, depart]];
+  while (tas.length) {
+    const [d, n] = retirer(tas);
+    if (n === arrivee) break;
+    if (d > distance.get(n)) continue;
+    const v = reseau.voisins[n];
+    for (let i = 0; i < v.length; i += 2) {
+      const m = v[i];
+      const nd = d + v[i + 1];
+      if (nd <= limite && nd < (distance.get(m) ?? Infinity)) {
+        distance.set(m, nd);
+        avant.set(m, n);
+        ajouter(tas, [nd, m]);
+      }
+    }
+  }
+  if (depart !== arrivee && !avant.has(arrivee)) return null;
+  const noeuds = [arrivee];
+  while (noeuds.at(-1) !== depart) noeuds.push(avant.get(noeuds.at(-1)));
+  return noeuds.reverse();
+}
+
+// Tracé entre deux arrêts : par les voies si possible, sinon en ligne droite (hors de Belgique).
+const trajets = new Map();
+function trajet(a, b) {
+  const cle = `${a.lat},${a.lon}>${b.lat},${b.lon}`;
+  if (!trajets.has(cle)) {
+    const droit = metres(a.lat, a.lon, b.lat, b.lon);
+    const noeuds = a.noeud >= 0 && b.noeud >= 0 ? cheminSurVoies(a.noeud, b.noeud, 2.5 * droit + 3000) : null;
+    const points = noeuds ? noeuds.map((n) => [reseau.lat[n], reseau.lon[n]]) : [[a.lat, a.lon], [b.lat, b.lon]];
+    const cumul = [0];
+    for (let i = 1; i < points.length; i++) cumul.push(cumul[i - 1] + metres(...points[i - 1], ...points[i]));
+    trajets.set(cle, { points, cumul });
+  }
+  return trajets.get(cle);
+}
+
+// Point situé à la fraction f (0 à 1) de la longueur d'un tracé.
+function pointSur({ points, cumul }, f) {
+  if (points.length < 2) return points[0];
+  const cible = f * cumul.at(-1);
+  let i = 1;
+  while (i < points.length - 1 && cumul[i] < cible) i++;
+  const longueur = cumul[i] - cumul[i - 1];
+  const g = longueur > 0 ? Math.min(1, Math.max(0, (cible - cumul[i - 1]) / longueur)) : 0;
+  const [la1, lo1] = points[i - 1];
+  const [la2, lo2] = points[i];
+  return [la1 + (la2 - la1) * g, lo1 + (lo2 - lo1) * g];
+}
+
 function couleurRetard(secondes) {
   if (secondes < 120) return couleurs.ok;
   if (secondes < 360) return couleurs.leger;
@@ -168,8 +314,7 @@ async function lireTrain(id) {
       .filter((s) => s.canceled !== "1" && nombre(s.stationinfo?.locationY) !== 0)
       .map((s) => ({
         gare: s.station,
-        lat: nombre(s.stationinfo.locationY),
-        lon: nombre(s.stationinfo.locationX),
+        ...surLesVoies(nombre(s.stationinfo.locationY), nombre(s.stationinfo.locationX)),
         arrivee: nombre(s.scheduledArrivalTime || s.time) + nombre(s.arrivalDelay),
         depart: nombre(s.scheduledDepartureTime || s.time) + nombre(s.departureDelay),
         retardArrivee: nombre(s.arrivalDelay),
@@ -207,8 +352,8 @@ function position(arrets, t) {
     const b = arrets[i + 1];
     if (t < a.depart) return { lat: a.lat, lon: a.lon, retard: a.retardDepart, suivant: i, aQuai: true };
     if (t < b.arrivee) {
-      const f = (t - a.depart) / Math.max(1, b.arrivee - a.depart);
-      return { lat: a.lat + (b.lat - a.lat) * f, lon: a.lon + (b.lon - a.lon) * f, retard: b.retardArrivee, suivant: i + 1, aQuai: false };
+      const [lat, lon] = pointSur(trajet(a, b), (t - a.depart) / Math.max(1, b.arrivee - a.depart));
+      return { lat, lon, retard: b.retardArrivee, suivant: i + 1, aQuai: false };
     }
   }
   return null;
@@ -323,10 +468,11 @@ function afficherDetail(train, ici) {
 
 function tracer(train) {
   trace?.remove();
-  const points = train.arrets.map((a) => [a.lat, a.lon]);
+  const arrets = train.arrets;
+  const parcours = arrets.slice(1).flatMap((b, i) => trajet(arrets[i], b).points);
   trace = L.layerGroup([
-    L.polyline(points, { color: couleurs.accent, weight: 3, opacity: 0.9, interactive: false }),
-    ...points.map((p) => L.circleMarker(p, {
+    L.polyline(parcours, { color: couleurs.accent, weight: 3, opacity: 0.9, interactive: false }),
+    ...arrets.map((a) => L.circleMarker([a.lat, a.lon], {
       radius: 3, weight: 1.5, color: couleurs.accent, fillColor: couleurs.panneau, fillOpacity: 1, interactive: false,
     })),
   ]).addTo(carte);
