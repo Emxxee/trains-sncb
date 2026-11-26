@@ -137,7 +137,7 @@ for li, pts in enumerate(lignes):
 
 # Gares belges : posées sur la voie la plus proche, raccord invisible vers les autres voies du quai
 gares = [g for g in json.load(open(gares_path, encoding="utf-8"))["station"] if g["id"].startswith("BE.NMBS.0088")]
-raccords, gares_posees = [], 0
+raccords, gares_posees, gares_points = [], 0, []
 for g in gares:
     x, y = vers_xy(float(g["locationX"]), float(g["locationY"]))
     cand = sorted(proches(x, y, GARE_M).items(), key=lambda kv: kv[1][0])
@@ -146,6 +146,7 @@ for g in gares:
     gares_posees += 1
     li, (d, si, t, qx, qy) = cand[0]
     principal = accrocher(li, si, t, qx, qy)
+    gares_points.append((g["id"][len("BE.NMBS."):], g["name"], principal))
     for lj, (dj, sj, tj, qxj, qyj) in cand[1:]:
         if dj <= d + QUAI_M:
             raccords.append((principal, accrocher(lj, sj, tj, qxj, qyj)))
@@ -224,10 +225,14 @@ for a, b in raccords:
     if pa != pb:
         liens.append([list(pa), list(pb)])
 
+gares_carte = [[num, nom, *vers_lonlat(*rep[trouver(pid)])] for num, nom, pid in gares_points]
+
 js = ("// Voies principales en service : Infrabel Open Data (licence CC0), simplifiées et raccordées aux jonctions.\n"
       "// RACCORDS : liaisons invisibles entre voies d'une même gare, pour le calcul des trajets.\n"
+      "// GARES_CARTE : gares belges d'iRail posées sur leur voie [numéro, nom, longitude, latitude].\n"
       "window.VOIES = " + json.dumps({"type": "MultiLineString", "coordinates": voies}, separators=(",", ":")) + ";\n"
-      "window.RACCORDS = " + json.dumps(liens, separators=(",", ":")) + ";\n")
+      "window.RACCORDS = " + json.dumps(liens, separators=(",", ":")) + ";\n"
+      "window.GARES_CARTE = " + json.dumps(gares_carte, separators=(",", ":"), ensure_ascii=False) + ";\n")
 with open(sortie, "w", encoding="utf-8") as f:
     f.write(js)
 
