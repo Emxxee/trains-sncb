@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <title>Trains SNCB en direct</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css"
+        integrity="sha512-Zcn6bjR/8RZbLEpLIeOwNtzREBAJnUKESxces60Mpoj+2okopSAcSUIUOseddDm0cxnGQzxIR7vJgsLZbdLE3w=="
+        crossorigin="anonymous" referrerpolicy="no-referrer">
+  <style>
+    /* Carte plein écran sur le fond gris de l'IGN, un panneau d'information flottant en haut à gauche.
+       Thème clair uniquement : les conditions de l'IGN interdisent de modifier ses tuiles (pas d'inversion en mode sombre). */
+    :root {
+      --fond: #f2f2f0;
+      --panneau: #ffffff;
+      --texte: #16212c;
+      --discret: #5a6876;
+      --filet: #dbe2e8;
+      --accent: #0a5aa8;
+      --voie: #2f3b47;
+      --contour: #ffffff;
+      --ok: #18945a;
+      --leger: #d6a000;
+      --moyen: #e5690f;
+      --fort: #d22a3e;
+      --ombre: 0 6px 24px rgba(15, 30, 45, 0.14);
+      --police: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html, body { height: 100%; margin: 0; }
+    body { background: var(--fond); color: var(--texte); font: 14px/1.45 var(--police); }
+    #carte { position: fixed; inset: 0; }
+    .leaflet-container { background: var(--fond); font: inherit; }
+
+    .panneau {
+      position: fixed;
+      z-index: 1000;
+      top: calc(env(safe-area-inset-top, 0px) + 12px);
+      left: calc(env(safe-area-inset-left, 0px) + 12px);
+      width: min(340px, calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+      max-height: calc(100% - 90px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+      overflow-y: auto;
+      display: grid;
+      gap: 14px;
+      padding: 16px 18px;
+      background: var(--panneau);
+      border: 1px solid var(--filet);
+      border-radius: 10px;
+      box-shadow: var(--ombre);
+    }
+    h1 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+    .sous-titre { margin: 2px 0 0; color: var(--discret); font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; }
+
+    .chiffres { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 0; }
+    .chiffres div { display: grid; gap: 2px; min-width: 0; }
+    .chiffres dd { margin: 0; font-size: 26px; font-weight: 650; line-height: 1.1; font-variant-numeric: tabular-nums; }
+    .chiffres dt { color: var(--discret); font-size: 12px; order: 2; }
+
+    .chargement { display: grid; gap: 6px; }
+    .barre { height: 4px; border-radius: 2px; background: var(--filet); overflow: hidden; }
+    #barre { height: 100%; width: 4%; background: var(--accent); transition: width 0.4s ease; }
+    #etat { margin: 0; color: var(--discret); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .alerte { margin: 0; padding: 8px 10px; border-radius: 6px; background: color-mix(in srgb, var(--fort) 14%, transparent); font-size: 13px; }
+
+    .legende { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 14px; color: var(--discret); font-size: 12px; }
+    .legende li, .pastille { display: inline-flex; align-items: center; gap: 6px; }
+    .legende i, .pastille i { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--c); box-shadow: 0 0 0 1.5px var(--contour), 0 0 0 2.5px var(--filet); }
+    .note { margin: 0; color: var(--discret); font-size: 12px; }
+
+    .detail { display: grid; gap: 10px; padding-top: 14px; border-top: 1px solid var(--filet); }
+    .detail-tete { display: flex; justify-content: space-between; align-items: start; gap: 12px; }
+    .detail h2 { margin: 0; font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    #d-direction { margin: 0; color: var(--discret); }
+    #d-fermer {
+      flex: none; width: 30px; height: 30px; border: 1px solid var(--filet); border-radius: 6px;
+      background: transparent; color: var(--texte); font: inherit; font-size: 18px; line-height: 1; cursor: pointer;
+    }
+    #d-fermer:hover { background: var(--filet); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .statut { margin: 0; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font-weight: 600; }
+    .arrets { list-style: none; margin: 0; padding: 0; display: grid; }
+    .arrets li { display: grid; grid-template-columns: 42px minmax(0, 1fr) auto; gap: 2px 10px; padding: 5px 0; font-size: 13px; }
+    .arrets li + li { border-top: 1px dashed var(--filet); }
+    .arrets time { font-weight: 600; font-variant-numeric: tabular-nums; }
+    .arrets .gare { overflow-wrap: anywhere; }
+    .arrets .infos { display: flex; gap: 8px; justify-content: end; color: var(--discret); font-size: 12px; white-space: nowrap; }
+    .arrets .passe { color: var(--discret); }
+    .arrets .saut { border-top-style: solid; }
+    .arrets .saut .gare::before { content: "… "; color: var(--discret); }
+
+    .leaflet-bar { border: 1px solid var(--filet) !important; box-shadow: var(--ombre) !important; }
+    .leaflet-bar a, .leaflet-bar a:hover { background: var(--panneau); color: var(--texte); border-bottom-color: var(--filet); }
+    .leaflet-control-attribution { background: color-mix(in srgb, var(--panneau) 85%, transparent) !important; color: var(--discret) !important; }
+    .leaflet-control-attribution a { color: var(--accent) !important; }
+    .infobulle { background: var(--panneau); color: var(--texte); border: 1px solid var(--filet); box-shadow: var(--ombre); font-weight: 600; }
+    .infobulle.leaflet-tooltip-top::before { border-top-color: var(--panneau); }
+
+    @media (max-width: 520px) {
+      .panneau { padding: 12px 14px; gap: 10px; max-height: 45%; }
+      .chiffres dd { font-size: 22px; }
+      .note { display: none; }
+      .leaflet-control-attribution { font-size: 10px; }
+    }
+  </style>
+</head>
+<body>
+  <div id="carte" role="region" aria-label="Carte de Belgique avec les trains en circulation"></div>
+
+  <aside id="panneau" class="panneau" aria-label="Trains en circulation">
+    <header>
+      <h1>Trains en direct</h1>
+      <p class="sous-titre">Réseau SNCB · Belgique</p>
+    </header>
+
+    <dl class="chiffres">
+      <div><dt>trains sur la carte</dt><dd id="nb-trains">0</dd></div>
+      <div><dt>avec 6 min de retard ou plus</dt><dd id="nb-retard">0</dd></div>
+    </dl>
+
+    <div id="chargement" class="chargement">
+      <div class="barre"><div id="barre"></div></div>
+      <p id="etat">Recherche des trains…</p>
+    </div>
+    <p id="alerte" class="alerte" role="status" hidden>iRail ne répond pas pour l'instant. La carte réessaie toute seule.</p>
+
+    <section id="detail" class="detail" aria-label="Train sélectionné" hidden>
+      <div class="detail-tete">
+        <div>
+          <h2 id="d-nom"></h2>
+          <p id="d-direction"></p>
+        </div>
+        <button id="d-fermer" type="button" aria-label="Fermer le détail du train">×</button>
+      </div>
+      <p id="d-statut" class="statut"></p>
+      <ol id="d-arrets" class="arrets"></ol>
+    </section>
+
+    <ul class="legende" aria-label="Couleur des trains selon le retard">
+      <li><i style="--c: var(--ok)"></i>0 à 1 min</li>
+      <li><i style="--c: var(--leger)"></i>2 à 5 min</li>
+      <li><i style="--c: var(--moyen)"></i>6 à 15 min</li>
+      <li><i style="--c: var(--fort)"></i>16 min et plus</li>
+    </ul>
+    <p class="note">Position estimée entre deux gares, d'après l'horaire et le retard annoncé. Cliquez sur un train pour voir ses arrêts. <span id="maj"></span></p>
+  </aside>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"
+          integrity="sha512-BwHfrr4c9kmRkLw6iXFdzcdWV/PGkVgiIyIWLLlTSXzWQzxuSg4DiQUCpauz/EWjgk5TYQqX/kvn9pG1NpYfqg=="
+          crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+  <script src="voies.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
