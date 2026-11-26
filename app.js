@@ -361,9 +361,9 @@ function ajouterCouches() {
     layout: { "circle-sort-key": ["get", "ordre"] },
     paint: {
       "circle-color": ["to-color", ["get", "couleur"]],
-      "circle-opacity": ["case", ["==", ["get", "provisoire"], 1], 0.45, 1],
+      "circle-opacity": ["case", ["==", ["get", "provisoire"], 1], 0.6, 1],
       "circle-stroke-color": couleurs.contour,
-      "circle-stroke-opacity": ["case", ["==", ["get", "provisoire"], 1], 0.6, 1],
+      "circle-stroke-opacity": ["case", ["==", ["get", "provisoire"], 1], 0.8, 1],
       "circle-stroke-width": ["interpolate", ["linear"], ["zoom"], 6, 1, 12, 1.8],
       "circle-radius": ["interpolate", ["linear"], ["zoom"], 6, selon(5, 2.8), 9, selon(7, 4.5), 12, selon(9, 6.5), 15, selon(12, 9)],
     },
