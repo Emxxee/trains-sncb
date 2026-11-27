@@ -30,6 +30,7 @@
       --leger: #e0a400;
       --moyen: #ec6b12;
       --fort: #d8263e;
+      --inconnu: #8f9ba7;
       --ombre: 0 8px 28px rgba(16, 28, 40, 0.16);
       --police: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
     }
@@ -47,6 +48,7 @@
         --leger: #f5c94c;
         --moyen: #ff9a4a;
         --fort: #ff6075;
+        --inconnu: #7c8996;
         --ombre: 0 8px 28px rgba(0, 0, 0, 0.55);
       }
     }
@@ -201,9 +203,10 @@
         <li><i class="point" style="--c: var(--leger)"></i>2 à 5 min</li>
         <li><i class="point" style="--c: var(--moyen)"></i>6 à 15 min</li>
         <li><i class="point" style="--c: var(--fort)"></i>16 min et plus</li>
+        <li id="legende-inconnu" hidden><i class="point approx" style="--c: var(--inconnu)"></i>retard pas encore connu</li>
         <li id="legende-approx" hidden><i class="point approx" style="--c: var(--ok)"></i>position approximative</li>
       </ul>
-      <p class="note">Position estimée le long des voies, d'après l'horaire et le retard annoncé. Choisissez un train pour voir ses arrêts. <span id="maj"></span></p>
+      <p class="note">Position estimée le long des voies, d'après l'horaire officiel et le retard annoncé. Choisissez un train pour voir ses arrêts. <span id="maj"></span></p>
     </section>
 
     <section id="detail" class="fiche detail" aria-label="Train sélectionné" hidden>
@@ -226,6 +229,6 @@
           crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   <!-- Le numéro de version force le téléchargement des nouveaux fichiers après une mise à jour. -->
   <script src="voies.js?v=2"></script>
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

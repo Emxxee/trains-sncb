@@ -1,0 +1,34 @@
+# Met à jour l'horaire officiel SNCB de la carte chaque semaine (et à la demande, onglet Actions).
+# Source : NMBS-SNCB – Open Data (licence CC BY 4.0), portail data.belgianmobility.io.
+name: Horaire SNCB
+
+on:
+  schedule:
+    - cron: "17 3 * * 1" # chaque lundi vers 4 h 17, heure belge d'hiver
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+jobs:
+  horaire:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Télécharger l'horaire SNCB
+        run: curl -sSfL --retry 3 --retry-delay 30 -o "$RUNNER_TEMP/sncb.zip" "https://api-management-discovery-production.azure-api.net/api/gtfs/feed/nmbssncb/static"
+
+      - name: Préparer les fichiers de la carte
+        run: python3 -I outils/horaire_gtfs.py "$RUNNER_TEMP/sncb.zip" horaire
+
+      - name: Publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add -A horaire
+          if git diff --cached --quiet; then echo "Horaire inchangé."; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "Horaire SNCB mis à jour"
+          git push
+          gh api -X POST "repos/${{ github.repository }}/pages/builds" > /dev/null || true

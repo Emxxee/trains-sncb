@@ -1,24 +1,30 @@
 "use strict";
 /* Trains SNCB en direct sur une carte de Belgique.
  *
- * Les trains SNCB ne publient pas de position GPS. La carte lit d'abord les tableaux
- * des arrivées des grandes gares (API iRail) : chaque train y figure avec sa gare
- * d'origine et son heure d'arrivée, ce qui suffit à le placer tout de suite, de façon
- * approximative, sur les voies. Elle lit ensuite l'horaire complet de chaque train,
- * un par un : le train passe alors à une position précise, recalculée quatre fois par
- * seconde le long des voies Infrabel.
+ * Les trains SNCB ne publient pas de position GPS. La carte procède en trois temps :
+ * 1. L'horaire officiel SNCB du jour (horaire/AAAA-MM-JJ.js, préparé par
+ *    outils/horaire_gtfs.py) donne tous les trains, leurs arrêts et leurs heures : ils
+ *    s'affichent tout de suite, à leur position prévue sur les voies Infrabel.
+ * 2. Les tableaux des grandes gares (API iRail) donnent en quelques secondes le retard
+ *    de la plupart des trains ; l'horaire détaillé de chaque train, lu ensuite un par un,
+ *    donne le retard exact à chaque arrêt et la voie.
+ * 3. Sans horaire du jour (fichier absent), la carte trouve les trains via les tableaux
+ *    des arrivées et les place d'abord de façon approximative, d'après leur gare d'origine.
+ * Les positions sont recalculées quatre fois par seconde.
  */
 
 const API = "https://api.irail.be/v1";
 const ECART_REQUETES_MS = 350;            // une requête lancée toutes les 350 ms : ≈ 2,9/s, sous la limite d'iRail (3/s)
-const SIMULTANEES = 3;                    // requêtes en cours en même temps, pour ne pas attendre chaque réponse
+const SIMULTANEES = 2;                    // requêtes en cours en même temps, pour ne pas attendre chaque réponse
+const SILENCE_ALERTE_MS = 45 * 1000;      // iRail muet depuis 45 s : on prévient
 const RECHERCHE_MS = 10 * 60 * 1000;      // relecture des tableaux des gares
 const RELECTURE_MS = 5 * 60 * 1000;       // relecture de l'horaire de chaque train
 const OUBLI_MS = 12 * 60 * 60 * 1000;     // un train arrivé n'est plus relu pendant 12 h
-const MEMOIRE_MS = 2 * 60 * 60 * 1000;    // horaires gardés pour la visite suivante
-const CLE_MEMOIRE = "trains-sncb-memoire";
+const MEMOIRE_MS = 2 * 60 * 60 * 1000;    // horaires lus gardés pour la visite suivante
+const CLE_MEMOIRE = "trains-sncb-memoire-2";
+const AVANCE_S = 60 * 60;                 // un train de l'horaire est suivi dès une heure avant son départ
 const RETARD_COMPTE = 6 * 60;             // la SNCB compte un train en retard à partir de 6 min
-// Vitesse moyenne arrêts compris (km/h), pour placer un train avant d'avoir lu son horaire.
+// Vitesse moyenne arrêts compris (km/h), pour placer un train absent de l'horaire avant d'avoir lu son parcours.
 const VITESSES = { IC: 80, P: 65, S: 50, L: 50, EC: 100, ECD: 110, EUR: 170, ICE: 170, TGV: 170 };
 // Ordre de la file de requêtes : tableaux des arrivées, puis premières lectures, puis relectures.
 const NIVEAU_LECTURE = 1e13;
@@ -60,18 +66,32 @@ const nombre = (valeur) => Number(valeur) || 0;
 const attendre = (ms) => new Promise((fin) => setTimeout(fin, Math.max(0, ms)));
 const formatHeure = new Intl.DateTimeFormat("fr-BE", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Brussels" });
 const formatSecondes = new Intl.DateTimeFormat("fr-BE", { timeStyle: "medium", timeZone: "Europe/Brussels" });
+const formatJour = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Brussels", year: "numeric", month: "2-digit", day: "2-digit" });
+const jourBruxelles = (ms) => formatJour.format(ms); // « AAAA-MM-JJ », date en Belgique
 const sombre = matchMedia("(prefers-color-scheme: dark)");
 const petitEcran = matchMedia("(max-width: 720px)");
 const survol = matchMedia("(hover: hover)"); // souris : bulle au survol ; écran tactile : pas de bulle
 const VIDE = { type: "FeatureCollection", features: [] };
 
-const trains = new Map();    // identifiant iRail → train
-const termines = new Map();  // identifiant iRail → moment de l'arrivée au terminus
-const file = [];             // requêtes en attente : tas de [priorité, tâche]
+/* Un train : { id, numero, type, nom, vehicule (identifiant iRail), arrets, prevu (horaire officiel),
+ * etat, version, lu, approche }. Son état dit d'où vient sa position :
+ *   "prevu"    horaire officiel, retard pas encore connu ;
+ *   "estime"   horaire officiel décalé du retard annoncé sur un tableau de gare ;
+ *   "lu"       horaire détaillé lu sur iRail (retard exact à chaque arrêt) ;
+ *   "approche" absent de l'horaire : position approximative d'après sa gare d'origine. */
+const trains = new Map();      // identifiant → train
+const parNumero = new Map();   // numéro du train → trains (un même numéro peut servir deux fois par jour)
+const termines = new Map();    // identifiant → moment de l'arrivée au terminus
+const file = [];               // requêtes en attente : tas de [priorité, tâche]
+const entreesHoraire = [];     // trains de l'horaire pas encore suivis, du départ le plus tardif au plus proche
+const numerosHoraire = new Set();
+const dejaSuivis = new Set();
+const joursCharges = new Map();
+let sourceHoraire = "";        // date de mise à jour de l'horaire officiel chargé
 let enCours = 0;
 let tableauxEnAttente = 0;
 let arriveesEnAttente = 0;
-let rechercheFaite = false;  // les tableaux des arrivées ont été lus au moins une fois
+let rechercheFaite = false;    // les tableaux des arrivées ont été lus au moins une fois
 let echecs = 0;
 let derniereReponse = 0;
 let selection = null;
@@ -238,8 +258,8 @@ function lireCouleurs() {
   const jeton = (nom) => style.getPropertyValue(nom).trim();
   return {
     ok: jeton("--ok"), leger: jeton("--leger"), moyen: jeton("--moyen"), fort: jeton("--fort"),
-    contour: jeton("--contour"), accent: jeton("--accent"), panneau: jeton("--panneau"),
-    texte: jeton("--texte"), voie: jeton("--voie"),
+    inconnu: jeton("--inconnu"), contour: jeton("--contour"), accent: jeton("--accent"),
+    panneau: jeton("--panneau"), texte: jeton("--texte"), voie: jeton("--voie"),
   };
 }
 
@@ -260,10 +280,11 @@ function marges() {
     : { top: 32, bottom: 32, left: panneau.right + 24, right: 48 };
 }
 
+const BELGIQUE = [[2.54, 49.5], [6.4, 51.5]];
 const carte = new maplibregl.Map({
   container: "carte",
   style: styleCarte(),
-  bounds: [[2.54, 49.5], [6.4, 51.5]],
+  bounds: BELGIQUE,
   fitBoundsOptions: { padding: marges() },
   minZoom: 5.5,
   maxZoom: 17,
@@ -280,10 +301,31 @@ const carte = new maplibregl.Map({
 carte.touchZoomRotate.disableRotation();
 carte.keyboard.disableRotation();
 carte.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right");
-carte.addControl(new maplibregl.AttributionControl({
-  compact: true,
-  customAttribution: 'Voies <a href="https://opendata.infrabel.be">Infrabel</a> · trains <a href="https://irail.be">iRail</a>',
-}), "bottom-right");
+
+// La carte suit la taille de sa zone (rotation du téléphone, page affichée après coup…) ;
+// tant qu'on ne l'a pas déplacée soi-même, elle reste cadrée sur la Belgique.
+let carteDeplacee = false;
+carte.on("movestart", (e) => {
+  if (e.originalEvent) carteDeplacee = true;
+});
+new ResizeObserver(() => {
+  carte.resize();
+  if (!carteDeplacee) carte.fitBounds(BELGIQUE, { padding: marges(), duration: 0 });
+}).observe($("carte"));
+
+// Sources citées sur la carte ; l'horaire officiel s'y ajoute une fois chargé (licence CC BY 4.0).
+let controleSources = null;
+function majSources() {
+  if (controleSources) carte.removeControl(controleSources);
+  const sources = ['Voies <a href="https://opendata.infrabel.be">Infrabel</a> · trains <a href="https://irail.be">iRail</a>'];
+  if (sourceHoraire) {
+    const [a, m, j] = sourceHoraire.split("-");
+    sources.push(`horaire <a href="https://data.belgianmobility.io">NMBS-SNCB – Open Data – ${j}/${m}/${a}</a>`);
+  }
+  controleSources = new maplibregl.AttributionControl({ compact: true, customAttribution: sources.join(" · ") });
+  carte.addControl(controleSources, "bottom-right");
+}
+majSources();
 
 const GARES_CARTE = {
   type: "FeatureCollection",
@@ -375,13 +417,128 @@ sombre.addEventListener("change", () => {
   carte.setStyle(styleCarte(), { diff: false });
 });
 
+// --- Liste des trains ------------------------------------------------------------
+
+function ajouterTrain(train) {
+  trains.set(train.id, train);
+  if (!parNumero.has(train.numero)) parNumero.set(train.numero, new Set());
+  parNumero.get(train.numero).add(train);
+}
+
+function terminer(id) {
+  const train = trains.get(id);
+  if (!train) return;
+  if (train === selection) deselectionner();
+  trains.delete(id);
+  parNumero.get(train.numero)?.delete(train);
+  termines.set(id, Date.now());
+}
+
+// Le train de ce numéro qui roule autour de cette heure (un numéro peut servir deux fois dans la journée).
+function trouver(numero, heure) {
+  for (const train of parNumero.get(numero) ?? []) {
+    const a = train.arrets;
+    if (!a?.length || (a[0].depart - 7200 <= heure && heure <= a.at(-1).arrivee + 7200)) return train;
+  }
+  return null;
+}
+
+// --- Horaire officiel du jour ----------------------------------------------------
+
+function chargerJour(jour) {
+  if (!joursCharges.has(jour)) {
+    joursCharges.set(jour, new Promise((fin) => {
+      const script = document.createElement("script");
+      script.src = `horaire/${jour}.js`;
+      script.onload = () => fin(integrerHoraire(window.HORAIRES?.[jour]));
+      script.onerror = () => fin(false); // pas d'horaire pour ce jour : la carte s'en passe
+      document.head.append(script);
+    }));
+  }
+  return joursCharges.get(jour);
+}
+
+// Heures de départ et d'arrivée (minutes) d'un train codé dans le fichier d'horaire.
+function bornes(flux) {
+  let t = 0;
+  let debut = 0;
+  let fin = 0;
+  for (let i = 0; i < flux.length; i += 3) {
+    const arrivee = i === 0 ? flux[1] : t + flux[i + 1];
+    t = arrivee + Math.max(0, flux[i + 2]);
+    if (i === 0) debut = t;
+    fin = arrivee;
+  }
+  return [debut, fin];
+}
+
+function integrerHoraire(donnees) {
+  if (!donnees) return false;
+  sourceHoraire = donnees.source;
+  const gares = donnees.gares.map(([uic, nom, lat, lon]) => ({ uic, gare: nom, ...surLesVoies(lat, lon) }));
+  for (const [numero, type, flux] of donnees.trains) {
+    const [debut, fin] = bornes(flux);
+    const depart = donnees.origine + debut * 60;
+    entreesHoraire.push({ cle: `${numero}@${depart}`, numero, type, flux, gares, origine: donnees.origine, debut: depart, fin: donnees.origine + fin * 60 });
+    numerosHoraire.add(numero);
+  }
+  entreesHoraire.sort((a, b) => b.debut - a.debut);
+  majSources();
+  return true;
+}
+
+function arretsHoraire(entree) {
+  const { flux, gares, origine } = entree;
+  const arrets = [];
+  let t = 0;
+  for (let i = 0; i < flux.length; i += 3) {
+    const g = gares[flux[i]];
+    const arrivee = i === 0 ? flux[1] : t + flux[i + 1];
+    const passage = flux[i + 2] < 0; // le train passe sans s'arrêter
+    t = arrivee + (passage ? 0 : flux[i + 2]);
+    arrets.push({
+      gare: g.gare, noeud: g.noeud, lat: g.lat, lon: g.lon, passage,
+      arrivee: origine + arrivee * 60, depart: origine + t * 60, retardArrivee: 0, retardDepart: 0, voie: "",
+    });
+  }
+  return arrets;
+}
+
+// Met en suivi les trains de l'horaire qui partent dans l'heure (ou roulent déjà).
+function suivreHoraire(maintenant) {
+  while (entreesHoraire.length && entreesHoraire.at(-1).debut - AVANCE_S <= maintenant) {
+    const entree = entreesHoraire.pop();
+    if (entree.fin <= maintenant || dejaSuivis.has(entree.cle) || trains.has(entree.cle)) continue;
+    dejaSuivis.add(entree.cle);
+    const prevu = arretsHoraire(entree);
+    const train = {
+      id: entree.cle, numero: entree.numero, type: entree.type, nom: `${entree.type} ${entree.numero}`,
+      vehicule: `BE.NMBS.${entree.numero}`, prevu, arrets: prevu, etat: "prevu", version: 1, lu: 0, approche: null,
+    };
+    ajouterTrain(train);
+    // Son horaire détaillé (retards, voies) est lu dix minutes avant le départ, ou tout de suite s'il roule.
+    const depart = prevu[0].depart * 1000;
+    setTimeout(() => ajouterTache(NIVEAU_LECTURE + depart, () => lireTrain(train.id)), Math.max(0, depart - 10 * 60 * 1000 - Date.now()));
+  }
+}
+
+// Retard annoncé sur un tableau de gare : en attendant l'horaire détaillé, il décale tout le trajet prévu.
+function decaler(train, retard) {
+  if (train.etat === "estime" && train.retard === retard) return;
+  train.retard = retard;
+  train.arrets = train.prevu.map((a) => ({ ...a, arrivee: a.arrivee + retard, depart: a.depart + retard, retardArrivee: retard, retardDepart: retard }));
+  train.etat = "estime";
+  train.version++;
+}
+
 // --- Requêtes iRail : jamais plus de 3 lancées par seconde ------------------
 
 function ajouterTache(priorite, tache) {
   ajouter(file, [priorite, tache]);
 }
 
-async function traiterFile() {
+async function traiterFile(horairePret) {
+  await horairePret; // l'horaire d'abord, pour reconnaître ses trains sur les tableaux des gares
   for (;;) {
     if (document.hidden || file.length === 0 || enCours >= SIMULTANEES) {
       await attendre(100);
@@ -423,9 +580,9 @@ function chercherTrains() {
   Object.values(GARES).forEach((gare, i) => {
     tableauxEnAttente += 2;
     arriveesEnAttente++;
-    // Les arrivées d'abord : elles donnent la gare d'origine, donc une position approximative immédiate.
+    // Les arrivées d'abord : retards des trains qui roulent, et gare d'origine des trains absents de l'horaire.
     ajouterTache(i, () => lireTableau(gare, "arrival"));
-    // Les départs ensuite, pour les trains qui partent d'une grande gare vers un petit terminus.
+    // Les départs ensuite : trains qui partent d'une grande gare.
     ajouterTache(NIVEAU_LECTURE + maintenant + 20 * 60 * 1000 + i, () => lireTableau(gare, "departure"));
   });
 }
@@ -438,15 +595,29 @@ async function lireTableau(gare, sens) {
     const ici = surLesVoies(nombre(tableau.stationinfo?.locationY), nombre(tableau.stationinfo?.locationX));
     const passages = sens === "arrival" ? tableau.arrivals?.arrival : tableau.departures?.departure;
     for (const passage of passages ?? []) {
+      const numero = passage.vehicleinfo?.number || passage.vehicle.match(/\d+$/)?.[0] || passage.vehicle;
+      const supprime = passage.canceled === "1";
+      const connu = trouver(numero, nombre(passage.time));
+      if (connu) {
+        connu.vehicule = passage.vehicle;
+        if (supprime) lireVite(connu); // supprimé ici : son horaire détaillé dira ce qui roule encore
+        else if (connu.etat === "prevu" || connu.etat === "estime") decaler(connu, nombre(passage.delay));
+        continue;
+      }
+      // Les trains de l'horaire pas encore suivis le seront à temps.
+      if (supprime || numerosHoraire.has(numero)) continue;
       const id = passage.vehicle;
-      if (passage.canceled === "1" || trains.has(id) || Date.now() - (termines.get(id) ?? 0) < OUBLI_MS) continue;
+      if (trains.has(id) || Date.now() - (termines.get(id) ?? 0) < OUBLI_MS) continue;
       const heure = nombre(passage.time) + nombre(passage.delay);
-      trains.set(id, {
+      ajouterTrain({
         id,
+        numero,
         nom: passage.vehicleinfo?.shortname || id,
         type: (passage.vehicleinfo?.type || "").replace(/\d+$/, ""),
-        arrets: [],
-        version: 0,
+        vehicule: id,
+        arrets: null,
+        etat: "approche",
+        version: 1,
         lu: 0,
         // Sur un tableau des arrivées, `station` est la gare d'origine du train.
         approche: sens === "arrival" ? {
@@ -463,15 +634,20 @@ async function lireTableau(gare, sens) {
   }
 }
 
+function lireVite(train) {
+  if (train.prioritaire || train.sansHoraire) return;
+  train.prioritaire = true;
+  ajouterTache(-1, () => lireTrain(train.id));
+}
+
 async function lireTrain(id) {
   const train = trains.get(id);
-  if (!train) return;
+  if (!train || train.sansHoraire) return;
+  train.prioritaire = false;
   let prochaine = RELECTURE_MS;
   try {
-    const donnees = await lireJson(`/vehicle/?id=${encodeURIComponent(id)}`);
-    train.nom = donnees.vehicleinfo?.shortname || train.nom;
-    train.type ||= (donnees.vehicleinfo?.type || "").replace(/\d+$/, "");
-    train.arrets = (donnees.stops?.stop ?? [])
+    const donnees = await lireJson(`/vehicle/?id=${encodeURIComponent(train.vehicule)}`);
+    const arrets = (donnees.stops?.stop ?? [])
       .filter((s) => s.canceled !== "1" && nombre(s.stationinfo?.locationY) !== 0)
       .map((s) => ({
         gare: s.station,
@@ -482,21 +658,29 @@ async function lireTrain(id) {
         retardDepart: nombre(s.departureDelay),
         voie: s.platform && s.platform !== "?" ? s.platform : "",
       }));
+    // Un même numéro peut servir deux fois dans la journée : on vérifie qu'iRail parle bien de ce trajet-là.
+    if (train.prevu && arrets.length && Math.abs(arrets[0].depart - arrets[0].retardDepart - train.prevu[0].depart) > 2 * 3600) {
+      train.sansHoraire = true; // on garde l'horaire officiel et les retards des tableaux
+      return;
+    }
+    train.nom = donnees.vehicleinfo?.shortname || train.nom;
+    train.type ||= (donnees.vehicleinfo?.type || "").replace(/\d+$/, "");
+    train.arrets = arrets;
+    train.etat = "lu";
     train.version++;
     train.lu = Date.now();
     train.approche = null;
-    const arrets = train.arrets;
-    if (arrets.length < 2 || Date.now() / 1000 >= arrets.at(-1).arrivee) return terminer(id);
+    if (arrets.length < 2 || Date.now() / 1000 >= arrets.at(-1).arrivee) return terminer(id); // supprimé, ou arrivé
     // Un train pas encore parti est relu juste avant son départ, pas toutes les 5 minutes.
     prochaine = Math.max(RELECTURE_MS, (arrets[0].depart - 90) * 1000 - Date.now());
   } catch (erreur) {
     if (erreur.statut === 404) {
-      // iRail ignore l'horaire de certains trains internationaux : on garde leur position approximative.
-      if (train.approche) train.sansHoraire = true;
+      // iRail ignore certains trains (souvent internationaux) : on garde l'horaire officiel ou la position approximative.
+      if (train.prevu || train.approche) train.sansHoraire = true;
       else terminer(id);
       return;
     }
-    if (train.version === 0) prochaine = 20 * 1000; // première lecture ratée : on réessaie vite
+    if (train.etat !== "lu") prochaine = 20 * 1000; // première lecture ratée : on réessaie vite
     throw erreur;
   } finally {
     if (trains.has(id) && !train.sansHoraire) {
@@ -505,23 +689,18 @@ async function lireTrain(id) {
   }
 }
 
-function terminer(id) {
-  if (selection?.id === id) deselectionner();
-  trains.delete(id);
-  termines.set(id, Date.now());
-}
-
-// --- Mémoire : les horaires déjà lus s'affichent tout de suite à la visite suivante ----
+// --- Mémoire : les horaires détaillés déjà lus servent tout de suite à la visite suivante ----
 
 function memoriser() {
   try {
     const maintenant = Date.now() / 1000;
     const liste = [];
     for (const t of trains.values()) {
-      if (t.version === 0 || t.arrets.at(-1).arrivee <= maintenant) continue;
-      liste.push([t.id, t.nom, t.type, t.lu, t.arrets.map((a) => [a.gare, a.lat, a.lon, a.arrivee, a.depart, a.retardArrivee, a.retardDepart, a.voie])]);
+      if (t.etat !== "lu" || t.arrets.at(-1).arrivee <= maintenant) continue;
+      liste.push([t.id, t.numero, t.nom, t.type, t.vehicule, t.lu,
+        t.arrets.map((a) => [a.gare, a.lat, a.lon, a.arrivee, a.depart, a.retardArrivee, a.retardDepart, a.voie])]);
     }
-    localStorage.setItem(CLE_MEMOIRE, JSON.stringify({ version: 1, moment: Date.now(), trains: liste }));
+    localStorage.setItem(CLE_MEMOIRE, JSON.stringify({ moment: Date.now(), trains: liste }));
   } catch {
     // Stockage indisponible (navigation privée, quota) : la carte s'en passe.
   }
@@ -530,12 +709,12 @@ function memoriser() {
 function restaurer() {
   try {
     const memoire = JSON.parse(localStorage.getItem(CLE_MEMOIRE) || "null");
-    if (memoire?.version !== 1 || Date.now() - memoire.moment > MEMOIRE_MS) return;
+    if (!memoire || Date.now() - memoire.moment > MEMOIRE_MS) return;
     const maintenant = Date.now() / 1000;
-    for (const [id, nom, type, lu, arrets] of memoire.trains) {
+    for (const [id, numero, nom, type, vehicule, lu, arrets] of memoire.trains) {
       if (arrets.at(-1)[3] <= maintenant) continue;
-      trains.set(id, {
-        id, nom, type, lu, version: 1, approche: null,
+      ajouterTrain({
+        id, numero, nom, type, vehicule, lu, etat: "lu", version: 1, approche: null,
         arrets: arrets.map(([gare, lat, lon, arrivee, depart, retardArrivee, retardDepart, voie]) => (
           { gare, ...surLesVoies(lat, lon), arrivee, depart, retardArrivee, retardDepart, voie })),
       });
@@ -548,7 +727,7 @@ function restaurer() {
 
 // --- Position des trains -----------------------------------------------------
 
-// Position précise, d'après l'horaire complet du train.
+// Position d'après les arrêts du train (horaire officiel ou détaillé).
 function position(arrets, t) {
   if (arrets.length < 2 || t < arrets[0].depart || t >= arrets.at(-1).arrivee) return null;
   for (let i = 0; i < arrets.length - 1; i++) {
@@ -563,7 +742,7 @@ function position(arrets, t) {
   return null;
 }
 
-// Position approximative, d'après la gare d'origine et l'heure d'arrivée dans une grande gare.
+// Position approximative d'un train absent de l'horaire, d'après sa gare d'origine et son heure d'arrivée.
 function positionApprochee(train, t) {
   const { origine, arrivee, heure, retard } = train.approche;
   const reste = heure - t; // secondes avant l'arrivée dans la grande gare
@@ -579,36 +758,39 @@ function positionApprochee(train, t) {
 
 function actualiser() {
   const t = Date.now() / 1000;
+  suivreHoraire(t);
   const points = [];
-  let enRetard = 0;
-  let lus = 0;
-  let approximatifs = 0;
+  const compte = { surCarte: 0, enRetard: 0, connus: 0, inconnus: 0, approximatifs: 0, lus: 0 };
   for (const train of trains.values()) {
-    if (train.version > 0) {
-      lus++;
-      if (t >= train.arrets.at(-1).arrivee) {
-        terminer(train.id);
-        continue;
-      }
-    } else if (train.sansHoraire && t > train.approche.heure + 120) {
+    const avecArrets = train.arrets?.length >= 2;
+    if (avecArrets && t >= train.arrets.at(-1).arrivee) {
       terminer(train.id);
       continue;
     }
-    const ici = train.version > 0 ? position(train.arrets, t) : train.approche ? positionApprochee(train, t) : null;
+    if (!avecArrets && train.sansHoraire && t > train.approche.heure + 120) {
+      terminer(train.id);
+      continue;
+    }
+    if (train.etat === "lu") compte.lus++;
+    const ici = avecArrets ? position(train.arrets, t) : train.approche ? positionApprochee(train, t) : null;
     train.ici = ici;
     if (!ici) {
       if (train === selection) deselectionner();
       continue;
     }
-    const provisoire = train.version === 0;
-    if (provisoire) approximatifs++;
-    if (ici.retard >= RETARD_COMPTE) enRetard++;
+    const inconnu = train.etat === "prevu";
+    const provisoire = inconnu || train.etat === "approche";
+    compte.surCarte++;
+    if (inconnu) compte.inconnus++;
+    else compte.connus++;
+    if (train.etat === "approche") compte.approximatifs++;
+    if (!inconnu && ici.retard >= RETARD_COMPTE) compte.enRetard++;
     points.push({
       type: "Feature",
       geometry: { type: "Point", coordinates: [ici.lon, ici.lat] },
       properties: {
         id: train.id,
-        couleur: couleurRetard(ici.retard),
+        couleur: inconnu ? couleurs.inconnu : couleurRetard(ici.retard),
         provisoire: provisoire ? 1 : 0,
         choisi: train === selection ? 1 : 0,
         ordre: train === selection ? 2 : provisoire ? 0 : 1,
@@ -617,7 +799,7 @@ function actualiser() {
   }
   donneesTrains = { type: "FeatureCollection", features: points };
   carte.getSource("trains")?.setData(donneesTrains);
-  majPanneau(points.length, enRetard, lus, approximatifs);
+  majPanneau(compte);
   if (selection?.ici) afficherDetail(selection);
 }
 
@@ -629,13 +811,21 @@ function ecrire(id, texte) {
   if (noeud.textContent !== valeur) noeud.textContent = valeur;
 }
 
-function majPanneau(surCarte, enRetard, lus, approximatifs) {
+function majPanneau({ surCarte, enRetard, connus, inconnus, approximatifs, lus }) {
   ecrire("nb-trains", surCarte);
   ecrire("nb-retard", enRetard);
   const total = trains.size;
   let message = "";
   let progression = null;
-  if (total === 0) {
+  if (sourceHoraire) {
+    // Avec l'horaire officiel, tous les trains sont là : on suit l'arrivée de leurs retards.
+    if (surCarte === 0) {
+      message = "Aucun train en circulation pour le moment.";
+    } else if (inconnus >= 5 || (!rechercheFaite && inconnus > 0)) {
+      message = `Retards reçus : ${connus} sur ${surCarte} trains`;
+      progression = connus / surCarte;
+    }
+  } else if (total === 0) {
     message = rechercheFaite ? "Aucun train en circulation pour le moment." : `Recherche des trains dans ${PIVOTS.size} gares…`;
     if (!rechercheFaite) progression = 0;
   } else if (total - lus >= 5 || (!rechercheFaite && lus < total)) {
@@ -648,8 +838,10 @@ function majPanneau(surCarte, enRetard, lus, approximatifs) {
   ecrire("etat", message);
   $("barre-cadre").hidden = progression === null;
   if (progression !== null) $("barre").style.width = `${Math.max(4, Math.round(progression * 100))}%`;
+  $("legende-inconnu").hidden = inconnus === 0;
   $("legende-approx").hidden = approximatifs === 0;
-  $("alerte").hidden = echecs < 5; // iRail renvoie parfois une erreur isolée : on n'alerte qu'au-delà
+  // iRail renvoie souvent des erreurs isolées aux heures chargées : on ne prévient que s'il ne répond plus du tout.
+  $("alerte").hidden = echecs < 5 || Date.now() - derniereReponse < SILENCE_ALERTE_MS;
   ecrire("maj", derniereReponse ? `Données reçues à ${formatSecondes.format(derniereReponse)}.` : "");
 }
 
@@ -660,20 +852,20 @@ function element(balise, classe, texte) {
   return noeud;
 }
 
-function pastille(retard) {
-  const noeud = element("span", "pastille", retard < 60 ? "À l'heure" : `+${Math.round(retard / 60)} min`);
+function pastille(retard, inconnu = false) {
+  const noeud = element("span", "pastille", inconnu ? "retard inconnu" : retard < 60 ? "À l'heure" : `+${Math.round(retard / 60)} min`);
   const point = element("i", "point", "");
-  point.style.setProperty("--c", couleurRetard(retard));
+  point.style.setProperty("--c", inconnu ? couleurs.inconnu : couleurRetard(retard));
   noeud.prepend(point);
   return noeud;
 }
 
 function libelle(train) {
-  if (train.version > 0) return `${train.nom} → ${train.arrets.at(-1).gare}`;
+  if (train.arrets?.length >= 2) return `${train.nom} → ${train.arrets.at(-1).gare}`;
   return train.approche ? `${train.nom} · depuis ${train.approche.origine.gare}` : train.nom;
 }
 
-function ligneArret(arret, i, ici, saut) {
+function ligneArret(arret, i, ici, prochain, saut) {
   const quitte = i < ici.suivant;
   const enGare = i === ici.suivant && ici.aQuai;
   const instant = quitte || enGare ? arret.depart : arret.arrivee;
@@ -681,7 +873,7 @@ function ligneArret(arret, i, ici, saut) {
   const ligne = document.createElement("li");
   if (quitte) ligne.classList.add("passe");
   if (enGare) ligne.classList.add("ici");
-  else if (i === ici.suivant) ligne.classList.add("suivant");
+  else if (i === prochain) ligne.classList.add("suivant");
   if (saut) ligne.classList.add("saut");
   const rail = element("span", "rail", "");
   rail.setAttribute("aria-hidden", "true");
@@ -693,14 +885,14 @@ function ligneArret(arret, i, ici, saut) {
 
 function afficherDetail(train) {
   const ici = train.ici;
-  const cle = `${train.id}|${train.version}|${ici.suivant}|${ici.aQuai}|${Math.round(ici.retard / 60)}|${train.sansHoraire}`;
+  const cle = `${train.id}|${train.etat}|${train.version}|${ici.suivant}|${ici.aQuai}|${Math.round(ici.retard / 60)}|${train.sansHoraire}`;
   if (cle === detailCle) return;
-  const nouveauTrace = !detailCle.startsWith(`${train.id}|${train.version}|`);
+  const nouveauTrace = !detailCle.startsWith(`${train.id}|${train.etat}|${train.version}|`);
   detailCle = cle;
   if (nouveauTrace) tracer();
   $("d-choix").hidden = true;
   ecrire("d-nom", train.nom);
-  if (train.version === 0) {
+  if (train.etat === "approche") {
     const { origine, arrivee, heure, retard } = train.approche;
     ecrire("d-direction", `depuis ${origine.gare}`);
     $("d-statut").replaceChildren(element("span", "", `Arrivée à ${arrivee.gare} vers ${formatHeure.format(heure * 1000)}`), pastille(retard));
@@ -712,15 +904,25 @@ function afficherDetail(train) {
     return;
   }
   const arrets = train.arrets;
-  const gare = arrets[ici.suivant].gare;
+  // Les gares où le train passe sans s'arrêter ne figurent pas dans la liste.
+  const visibles = arrets.flatMap((a, i) => (a.passage ? [] : [i]));
+  let k = visibles.findIndex((i) => i >= ici.suivant);
+  if (k < 0) k = visibles.length - 1;
+  const prochain = visibles[k];
   ecrire("d-direction", `vers ${arrets.at(-1).gare}`);
-  $("d-statut").replaceChildren(element("span", "", ici.aQuai ? `À quai à ${gare}` : `En route vers ${gare}`), pastille(ici.retard));
-  $("d-remarque").hidden = true;
-  const premier = Math.max(0, ici.suivant - 1);
-  const dernier = Math.min(arrets.length - 1, ici.suivant + 5);
-  const lignes = [];
-  for (let i = premier; i <= dernier; i++) lignes.push(ligneArret(arrets[i], i, ici, false));
-  if (dernier < arrets.length - 1) lignes.push(ligneArret(arrets.at(-1), arrets.length - 1, ici, true));
+  const gare = arrets[prochain].gare;
+  const inconnu = train.etat === "prevu";
+  $("d-statut").replaceChildren(element("span", "", ici.aQuai ? `À quai à ${gare}` : `En route vers ${gare}`), pastille(ici.retard, inconnu));
+  $("d-remarque").hidden = !inconnu;
+  if (inconnu) {
+    ecrire("d-remarque", train.sansHoraire
+      ? "Horaire prévu : iRail ne donne pas le retard de ce train."
+      : "Horaire prévu : le retard de ce train arrive dans un instant.");
+  }
+  const premier = Math.max(0, k - 1);
+  const dernier = Math.min(visibles.length - 1, k + 5);
+  const lignes = visibles.slice(premier, dernier + 1).map((i) => ligneArret(arrets[i], i, ici, prochain, false));
+  if (dernier < visibles.length - 1) lignes.push(ligneArret(arrets[visibles.at(-1)], visibles.at(-1), ici, prochain, true));
   $("d-arrets").replaceChildren(...lignes);
 }
 
@@ -730,7 +932,7 @@ function donneesTrace() {
   const train = selection;
   let arrets;
   let points;
-  if (train?.version > 0) {
+  if (train?.arrets?.length >= 2) {
     arrets = train.arrets;
     points = arrets.slice(1).flatMap((b, i) => trajet(arrets[i], b).points);
   } else if (train?.approche) {
@@ -739,12 +941,12 @@ function donneesTrace() {
   } else {
     return VIDE;
   }
-  const approx = train.version > 0 ? 0 : 1;
+  const approx = train.etat === "approche" ? 1 : 0;
   return {
     type: "FeatureCollection",
     features: [
       { type: "Feature", geometry: { type: "LineString", coordinates: points.map(([lat, lon]) => [lon, lat]) }, properties: { approx } },
-      ...arrets.map((a) => ({ type: "Feature", geometry: { type: "Point", coordinates: [a.lon, a.lat] }, properties: { approx } })),
+      ...arrets.filter((a) => !a.passage).map((a) => ({ type: "Feature", geometry: { type: "Point", coordinates: [a.lon, a.lat] }, properties: { approx } })),
     ],
   };
 }
@@ -760,10 +962,7 @@ function selectionner(train) {
   detailCle = "";
   $("detail").hidden = false;
   $("detail").scrollTop = 0;
-  if (train.version === 0 && !train.sansHoraire && !train.prioritaire) {
-    train.prioritaire = true;
-    ajouterTache(-1, () => lireTrain(train.id)); // son horaire complet passe devant
-  }
+  if (train.etat === "approche" || train.etat === "prevu") lireVite(train); // son retard passe devant
   actualiser();
   tracer();
   if (petitEcran.matches && train.ici) degager(train.ici);
@@ -799,7 +998,7 @@ function proposerChoix(ids) {
     const bouton = element("button", "", "");
     bouton.type = "button";
     const point = element("i", "point", "");
-    point.style.setProperty("--c", couleurRetard(train.ici?.retard ?? 0));
+    point.style.setProperty("--c", train.etat === "prevu" ? couleurs.inconnu : couleurRetard(train.ici?.retard ?? 0));
     bouton.append(point, element("span", "", libelle(train)));
     bouton.addEventListener("click", () => selectionner(train));
     boutons.push(bouton);
@@ -836,7 +1035,8 @@ carte.on("mousemove", "trains", (e) => {
   carte.getCanvas().style.cursor = "pointer";
   const contenu = element("div", "", "");
   contenu.append(element("span", "", libelle(train)));
-  if (train.version === 0) contenu.append(element("small", "", "position approximative"));
+  if (train.etat === "approche") contenu.append(element("small", "", "position approximative"));
+  else if (train.etat === "prevu") contenu.append(element("small", "", "retard pas encore connu"));
   infobulle ??= new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 12, className: "bulle", maxWidth: "300px" });
   infobulle.setLngLat(e.features[0].geometry.coordinates).setDOMContent(contenu).addTo(carte);
 });
@@ -858,10 +1058,14 @@ window.addEventListener("pagehide", memoriser);
 // --- Démarrage ---------------------------------------------------------------
 
 restaurer();
+const horairePret = chargerJour(jourBruxelles(Date.now()));
+horairePret.then(actualiser);
 chercherTrains();
-traiterFile();
+traiterFile(horairePret);
 setInterval(chercherTrains, RECHERCHE_MS);
 setInterval(memoriser, 30 * 1000);
+// Le fichier du lendemain est chargé deux heures avant minuit, pour les trains de nuit et du petit matin.
+setInterval(() => chargerJour(jourBruxelles(Date.now() + 2 * 3600 * 1000)), 5 * 60 * 1000);
 setInterval(() => {
   if (!document.hidden) actualiser();
 }, 250);
