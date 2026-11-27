@@ -14,6 +14,8 @@ Carte de Belgique qui montre les trains SNCB en circulation, avec leur retard.
 
 Les trains avancent le long des voies, à vitesse constante entre deux arrêts. Les horaires détaillés lus sont gardés 2 heures dans le navigateur, pour la visite suivante.
 
+**Toucher un train** ouvre ses arrêts, avec les heures, les voies et les retards. **Toucher une gare** (les grandes dès le zoom 7, les autres à partir du zoom 9) affiche ses prochains départs : heure, destination, train, voie (en orange si elle a changé), retard ou suppression. La liste est relue chaque minute, et un départ dont le train roule déjà s'ouvre sur la carte. Quand un train et une gare se touchent, la fiche propose de choisir.
+
 ## Données
 
 - **Horaire :** NMBS-SNCB – Open Data ([portail data.belgianmobility.io](https://data.belgianmobility.io), licence CC BY 4.0), allégé par `outils/horaire_gtfs.py` en un fichier par jour, de la veille à 3 semaines. La date de l'horaire est citée en bas de la carte.

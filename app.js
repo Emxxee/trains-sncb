@@ -94,7 +94,8 @@ let arriveesEnAttente = 0;
 let rechercheFaite = false;    // les tableaux des arrivées ont été lus au moins une fois
 let echecs = 0;
 let derniereReponse = 0;
-let selection = null;
+let selection = null;         // train dont la fiche est ouverte
+let gareChoisie = null;       // gare dont les départs sont affichés : { id, nom, lat, lon, departs, moment, erreur }
 let detailCle = "";
 let donneesTrains = VIDE;
 let infobulle = null;
@@ -332,9 +333,10 @@ const GARES_CARTE = {
   features: (window.GARES_CARTE ?? []).map(([numero, nom, lon, lat]) => ({
     type: "Feature",
     geometry: { type: "Point", coordinates: [lon, lat] },
-    properties: { nom, pivot: PIVOTS.has(numero) ? 1 : 0 },
+    properties: { id: numero, nom, pivot: PIVOTS.has(numero) ? 1 : 0 },
   })),
 };
+const COUCHES_GARES = ["gares-pivots", "gares-autres", "gares-noms-pivots", "gares-noms"];
 
 // Couches ajoutées au fond de carte, à chaque chargement de style (et au passage clair/sombre).
 function ajouterCouches() {
@@ -364,13 +366,24 @@ function ajouterCouches() {
   });
 
   carte.addSource("gares", { type: "geojson", data: GARES_CARTE });
-  carte.addLayer({
-    id: "gares", type: "circle", source: "gares", minzoom: 9,
+  // Les grandes gares dès le zoom 7, les autres à partir de 9 ; toutes s'ouvrent d'un toucher.
+  const gares = (id, pivot, minzoom) => ({
+    id, type: "circle", source: "gares", minzoom, filter: ["==", ["get", "pivot"], pivot],
     paint: {
       "circle-color": couleurs.panneau,
       "circle-stroke-color": couleurs.voie,
-      "circle-radius": ["interpolate", ["linear"], ["zoom"], 9, 2, 13, 4, 16, 6],
-      "circle-stroke-width": ["interpolate", ["linear"], ["zoom"], 9, 1, 14, 1.6],
+      "circle-radius": ["interpolate", ["linear"], ["zoom"], 7, 2.5, 9, pivot ? 3.5 : 2, 13, pivot ? 5 : 4, 16, 6],
+      "circle-stroke-width": ["interpolate", ["linear"], ["zoom"], 7, 1, 14, 1.6],
+    },
+  });
+  carte.addLayer(gares("gares-autres", 0, 9));
+  carte.addLayer(gares("gares-pivots", 1, 7));
+  carte.addSource("gare-choisie", { type: "geojson", data: donneesGareChoisie() });
+  carte.addLayer({
+    id: "gare-choisie", type: "circle", source: "gare-choisie",
+    paint: {
+      "circle-opacity": 0, "circle-stroke-color": couleurs.accent, "circle-stroke-width": 3,
+      "circle-radius": ["interpolate", ["linear"], ["zoom"], 6, 7, 12, 10, 15, 13],
     },
   });
   carte.addLayer({
@@ -891,6 +904,7 @@ function afficherDetail(train) {
   detailCle = cle;
   if (nouveauTrace) tracer();
   $("d-choix").hidden = true;
+  $("d-departs").hidden = true;
   ecrire("d-nom", train.nom);
   if (train.etat === "approche") {
     const { origine, arrivee, heure, retard } = train.approche;
@@ -958,6 +972,7 @@ function tracer() {
 function selectionner(train) {
   if (!train) return;
   infobulle?.remove();
+  fermerGare();
   selection = train;
   detailCle = "";
   $("detail").hidden = false;
@@ -965,33 +980,160 @@ function selectionner(train) {
   if (train.etat === "approche" || train.etat === "prevu") lireVite(train); // son retard passe devant
   actualiser();
   tracer();
-  if (petitEcran.matches && train.ici) degager(train.ici);
+  if (train.ici) degager(train.ici);
 }
 
 function deselectionner() {
-  $("detail").hidden = true; // ferme aussi la liste de choix
+  $("detail").hidden = true; // ferme aussi la liste de choix et les départs d'une gare
+  fermerGare();
   if (!selection) return;
   selection = null;
   detailCle = "";
   carte.getSource("trace")?.setData(VIDE);
 }
 
-// Sur téléphone, recentre le train s'il est caché par le résumé ou par la fiche.
-function degager({ lat, lon }) {
-  requestAnimationFrame(() => {
-    const haut = $("panneau").getBoundingClientRect().bottom;
-    const bas = $("detail").getBoundingClientRect().top;
-    const y = carte.project([lon, lat]).y;
-    if (y > haut + 24 && y < bas - 24) return;
-    carte.easeTo({ center: [lon, lat], offset: [0, (haut + bas - carte.getContainer().clientHeight) / 2], duration: 500 });
+// --- Départs d'une gare --------------------------------------------------------
+
+const donneesGareChoisie = () => (gareChoisie
+  ? { type: "Feature", geometry: { type: "Point", coordinates: [gareChoisie.lon, gareChoisie.lat] }, properties: {} }
+  : VIDE);
+
+function fermerGare() {
+  if (!gareChoisie) return;
+  gareChoisie = null;
+  carte.getSource("gare-choisie")?.setData(VIDE);
+}
+
+function ouvrirGare(gare) {
+  deselectionner();
+  infobulle?.remove();
+  gareChoisie = { ...gare, departs: null, moment: 0, erreur: false };
+  carte.getSource("gare-choisie")?.setData(donneesGareChoisie());
+  afficherGare();
+  $("detail").hidden = false;
+  $("detail").scrollTop = 0;
+  lireDeparts();
+  degager(gare);
+}
+
+// Tableau des départs (iRail), en tête de file : il s'affiche dans la seconde.
+function lireDeparts() {
+  const gare = gareChoisie;
+  if (!gare || gare.enLecture) return;
+  gare.enLecture = true;
+  ajouterTache(-2, async () => {
+    try {
+      const tableau = await lireJson(`/liveboard/?id=BE.NMBS.${gare.id}&arrdep=departure`);
+      gare.departs = tableau.departures?.departure ?? [];
+      gare.erreur = false;
+      gare.moment = Date.now();
+    } catch (erreur) {
+      gare.erreur = true;
+      gare.moment = Date.now() - 45 * 1000; // nouvel essai dans 15 s
+      throw erreur;
+    } finally {
+      gare.enLecture = false;
+      if (gareChoisie === gare) {
+        const premiereFois = !gare.affichee && gare.departs;
+        afficherGare();
+        if (premiereFois) {
+          gare.affichee = true;
+          degager(gare); // la liste agrandit la fiche : la gare ne doit pas passer dessous
+        }
+      }
+    }
   });
 }
 
-// Plusieurs trains au même endroit (souvent en gare) : la fiche propose de choisir, les plus proches d'abord.
-function proposerChoix(ids) {
+function afficherGare() {
+  const gare = gareChoisie;
+  ecrire("d-nom", gare.nom);
+  ecrire("d-direction", gare.departs && !gare.erreur ? `Prochains départs · mis à jour à ${formatHeure.format(gare.moment)}` : "Prochains départs");
+  $("d-statut").replaceChildren();
+  $("d-choix").hidden = true;
+  $("d-arrets").replaceChildren();
+  let remarque = "";
+  if (!gare.departs) {
+    remarque = gare.erreur
+      ? "Les départs de cette gare ne sont pas disponibles pour le moment. Nouvel essai dans un instant."
+      : "Chargement des départs…";
+  } else if (gare.departs.length === 0) {
+    remarque = "Aucun départ dans l'heure.";
+  }
+  ecrire("d-remarque", remarque);
+  $("d-remarque").hidden = !remarque;
+  $("d-departs").replaceChildren(...(gare.departs ?? []).slice(0, 20).map(ligneDepart));
+  $("d-departs").hidden = !gare.departs?.length;
+}
+
+function ligneDepart(depart) {
+  const numero = depart.vehicleinfo?.number || depart.vehicle?.match(/\d+$/)?.[0];
+  const heure = nombre(depart.time);
+  const train = numero ? trouver(numero, heure) : null;
+  const surLaCarte = Boolean(train?.ici);
+  const supprime = depart.canceled === "1";
+  const ligne = document.createElement("li");
+  if (supprime) ligne.classList.add("supprime");
+  if (depart.left === "1") ligne.classList.add("parti");
+  // Un départ dont le train roule déjà s'ouvre sur la carte.
+  const contenu = element(surLaCarte ? "button" : "div", "depart", "");
+  if (surLaCarte) {
+    contenu.type = "button";
+    contenu.addEventListener("click", () => selectionner(train));
+  }
+  const nomTrain = depart.vehicleinfo?.shortname || "";
+  const infos = element("span", "infos", "");
+  if (depart.platform && depart.platform !== "?") {
+    const modifiee = depart.platforminfo?.normal === "0";
+    const voie = element("span", modifiee ? "voie modifiee" : "voie", `voie ${depart.platform}`);
+    if (modifiee) voie.title = "Voie modifiée";
+    infos.append(voie);
+  }
+  infos.append(supprime ? element("span", "pastille annule", "Supprimé") : pastille(nombre(depart.delay)));
+  contenu.append(
+    element("time", "", formatHeure.format(heure * 1000)),
+    element("span", "destination", depart.station),
+    element("span", "train", surLaCarte ? `${nomTrain} · voir sur la carte ›` : nomTrain),
+    infos,
+  );
+  ligne.append(contenu);
+  return ligne;
+}
+
+// Les départs affichés sont relus chaque minute.
+setInterval(() => {
+  if (gareChoisie && !document.hidden && Date.now() - gareChoisie.moment > 60 * 1000) lireDeparts();
+}, 5 * 1000);
+
+// Recentre la carte sur un train ou une gare s'il est caché par les fiches
+// (sur téléphone : le résumé en haut et la fiche en bas ; sur ordinateur : la colonne de gauche).
+function degager({ lat, lon }) {
+  const p = carte.project([lon, lat]);
+  if (petitEcran.matches) {
+    const haut = $("panneau").getBoundingClientRect().bottom;
+    const bas = $("detail").getBoundingClientRect().top; // mesure la fiche telle qu'elle vient d'être remplie
+    if (p.y > haut + 24 && p.y < bas - 24) return;
+    carte.easeTo({ center: [lon, lat], offset: [0, (haut + bas - carte.getContainer().clientHeight) / 2], duration: 500 });
+  } else {
+    const gauche = document.querySelector(".interface").getBoundingClientRect().right;
+    if (p.x > gauche + 24) return;
+    carte.easeTo({ center: [lon, lat], offset: [gauche / 2, 0], duration: 500 });
+  }
+}
+
+// Plusieurs trains au même endroit (souvent en gare) : la fiche propose de choisir, la gare puis les trains les plus proches.
+function proposerChoix(ids, gare) {
   deselectionner();
   infobulle?.remove();
   const boutons = [];
+  if (gare) {
+    const bouton = element("button", "", "");
+    bouton.type = "button";
+    const de = /^[aeiouyàâéèêëîïôûü]/i.test(gare.nom) ? "d'" : "de "; // « d'Ottignies », « de Namur »
+    bouton.append(element("i", "point gare", ""), element("span", "", `Départs ${de}${gare.nom}`));
+    bouton.addEventListener("click", () => ouvrirGare(gare));
+    boutons.push(bouton);
+  }
   for (const id of ids.slice(0, 12)) {
     const train = trains.get(id);
     if (!train) continue;
@@ -1003,30 +1145,55 @@ function proposerChoix(ids) {
     bouton.addEventListener("click", () => selectionner(train));
     boutons.push(bouton);
   }
-  ecrire("d-nom", `${ids.length} trains ici`);
-  ecrire("d-direction", "Choisissez un train :");
+  ecrire("d-nom", ids.length > 1 ? `${ids.length} trains ici` : gare ? gare.nom : "1 train ici");
+  ecrire("d-direction", "Que voulez-vous voir ?");
   $("d-statut").replaceChildren();
   $("d-remarque").hidden = true;
   $("d-arrets").replaceChildren();
+  $("d-departs").hidden = true;
   $("d-choix").replaceChildren(...boutons);
   $("d-choix").hidden = false;
   $("detail").hidden = false;
   $("detail").scrollTop = 0;
 }
 
+// Un toucher ouvre le train ou la gare visés ; s'il y en a plusieurs, la fiche propose de choisir.
 carte.on("click", (e) => {
-  if (!carte.getLayer("trains")) return;
+  if (!carte.getLayer("trains") || !COUCHES_GARES.every((c) => carte.getLayer(c))) return;
   const r = petitEcran.matches ? 16 : 8;
-  const distances = new Map();
-  for (const f of carte.queryRenderedFeatures([[e.point.x - r, e.point.y - r], [e.point.x + r, e.point.y + r]], { layers: ["trains"] })) {
+  const zone = [[e.point.x - r, e.point.y - r], [e.point.x + r, e.point.y + r]];
+  const distance = (f) => {
     const p = carte.project(f.geometry.coordinates);
-    const d = Math.hypot(p.x - e.point.x, p.y - e.point.y);
+    return Math.hypot(p.x - e.point.x, p.y - e.point.y);
+  };
+  const distances = new Map();
+  for (const f of carte.queryRenderedFeatures(zone, { layers: ["trains"] })) {
+    const d = distance(f);
     if (d < (distances.get(f.properties.id) ?? Infinity)) distances.set(f.properties.id, d);
   }
   const ids = [...distances].sort((a, b) => a[1] - b[1]).map(([id]) => id);
-  if (ids.length === 0) deselectionner();
-  else if (ids.length === 1) selectionner(trains.get(ids[0]));
-  else proposerChoix(ids);
+  const gares = carte.queryRenderedFeatures(zone, { layers: COUCHES_GARES }).sort((a, b) => distance(a) - distance(b));
+  const gare = gares[0] && {
+    id: gares[0].properties.id, nom: gares[0].properties.nom,
+    lon: gares[0].geometry.coordinates[0], lat: gares[0].geometry.coordinates[1],
+  };
+  if (ids.length === 0 && !gare) deselectionner();
+  else if (ids.length === 0) ouvrirGare(gare);
+  else if (ids.length === 1 && !gare) selectionner(trains.get(ids[0]));
+  else proposerChoix(ids, gare);
+});
+
+carte.on("mousemove", COUCHES_GARES, (e) => {
+  if (!survol.matches || carte.queryRenderedFeatures(e.point, { layers: ["trains"] }).length) return;
+  carte.getCanvas().style.cursor = "pointer";
+  const contenu = element("div", "", "");
+  contenu.append(element("span", "", e.features[0].properties.nom), element("small", "", "voir les départs"));
+  infobulle ??= new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 12, className: "bulle", maxWidth: "300px" });
+  infobulle.setLngLat(e.features[0].geometry.coordinates).setDOMContent(contenu).addTo(carte);
+});
+carte.on("mouseleave", COUCHES_GARES, () => {
+  carte.getCanvas().style.cursor = "";
+  infobulle?.remove();
 });
 
 carte.on("mousemove", "trains", (e) => {

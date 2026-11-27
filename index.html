@@ -140,6 +140,26 @@
     .arrets .suivant .gare, .arrets .ici .gare { font-weight: 600; }
     .arrets .saut .rail::before { background: repeating-linear-gradient(to bottom, color-mix(in srgb, var(--accent) 40%, transparent) 0 3px, transparent 3px 7px); }
 
+    /* Départs d'une gare : heure, destination et train, puis voie et retard. */
+    .departs { margin: 0 -8px; padding: 0; list-style: none; }
+    .departs li + li { border-top: 1px solid var(--filet); }
+    .depart {
+      width: 100%; padding: 7px 8px; display: grid; grid-template-columns: 42px minmax(0, 1fr) auto;
+      grid-template-areas: "heure destination infos" "heure train infos"; align-items: center; column-gap: 10px;
+      border: 0; border-radius: 8px; background: transparent; color: var(--texte); font: inherit; font-size: 13px; text-align: left;
+    }
+    button.depart { cursor: pointer; }
+    button.depart:hover { background: var(--filet); }
+    .depart time { grid-area: heure; font-weight: 650; font-variant-numeric: tabular-nums; }
+    .depart .destination { grid-area: destination; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+    .depart .train { grid-area: train; color: var(--discret); font-size: 12px; }
+    .depart .infos { grid-area: infos; display: flex; flex-direction: column; align-items: end; gap: 2px; color: var(--discret); font-size: 12px; white-space: nowrap; }
+    .depart .voie.modifiee { color: var(--moyen); font-weight: 700; }
+    .pastille.annule { color: var(--fort); }
+    .supprime .depart time, .supprime .destination { color: var(--discret); text-decoration: line-through; }
+    .parti .depart { opacity: 0.55; }
+    .point.gare { background: var(--panneau); box-shadow: 0 0 0 2px var(--voie); }
+
     /* Commandes et bulles de la carte, aux couleurs de la page. */
     .maplibregl-ctrl-bottom-right { right: env(safe-area-inset-right, 0px); bottom: env(safe-area-inset-bottom, 0px); }
     .maplibregl-ctrl-group { overflow: hidden; border: 1px solid var(--filet); border-radius: 10px !important; background: var(--panneau) !important; box-shadow: var(--ombre) !important; }
@@ -206,7 +226,7 @@
         <li id="legende-inconnu" hidden><i class="point approx" style="--c: var(--inconnu)"></i>retard pas encore connu</li>
         <li id="legende-approx" hidden><i class="point approx" style="--c: var(--ok)"></i>position approximative</li>
       </ul>
-      <p class="note">Position estimée le long des voies, d'après l'horaire officiel et le retard annoncé. Choisissez un train pour voir ses arrêts. <span id="maj"></span></p>
+      <p class="note">Position estimée le long des voies, d'après l'horaire officiel et le retard annoncé. Choisissez un train pour voir ses arrêts, ou une gare pour ses prochains départs. <span id="maj"></span></p>
     </section>
 
     <section id="detail" class="fiche detail" aria-label="Train sélectionné" hidden>
@@ -221,6 +241,7 @@
       <p id="d-remarque" class="remarque" hidden></p>
       <div id="d-choix" class="choix" hidden></div>
       <ol id="d-arrets" class="arrets"></ol>
+      <ol id="d-departs" class="departs" aria-label="Prochains départs" hidden></ol>
     </section>
   </div>
 
@@ -229,6 +250,6 @@
           crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   <!-- Le numéro de version force le téléchargement des nouveaux fichiers après une mise à jour. -->
   <script src="voies.js?v=2"></script>
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>
